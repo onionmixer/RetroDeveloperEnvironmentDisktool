@@ -104,7 +104,64 @@ ValidationResult Human68kHandler::validateExtended() const {
         result.addInfo("BPB total sectors match the image (" +
                        std::to_string(m_totalSectors) + ")");
     }
+    // Entry names with a path separator (older rdedisktool versions stored
+    // "SUB/A.TXT" as one root name when asked to add into a subdirectory).
+    std::vector<uint16_t> visited;
+    checkEntryNames(0, "", visited, result);
     return result;
+}
+
+void Human68kHandler::checkEntryNames(uint16_t cluster, const std::string& path,
+                                      std::vector<uint16_t>& visited,
+                                      ValidationResult& result) const {
+    std::vector<DirEntry> entries;
+    try {
+        entries = getDirectoryEntries(cluster);
+    } catch (const std::exception&) {
+        return;  // unreadable chain: not this check's business
+    }
+    for (const auto& entry : entries) {
+        const uint8_t first = static_cast<uint8_t>(entry.name[0]);
+        if (first == DIR_FREE || first == DIR_END || (entry.attr & ATTR_VOLUME_ID)) {
+            continue;
+        }
+        const bool dotEntry =
+            (std::memcmp(entry.name, ".       ", 8) == 0 ||
+             std::memcmp(entry.name, "..      ", 8) == 0) &&
+            std::memcmp(entry.ext, "   ", 3) == 0;
+        if (dotEntry) {
+            continue;
+        }
+        // A '\\' can be the second byte of a Shift_JIS character: a lead byte
+        // (81-9F, E0-FC) followed by a trail byte (40-7E, 80-FC) in the same
+        // field is one character; any other '/' or '\\' is a separator.
+        auto isLead = [](uint8_t b) { return (b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC); };
+        auto isTrail = [](uint8_t b) { return (b >= 0x40 && b <= 0x7E) || (b >= 0x80 && b <= 0xFC); };
+        bool bad = false;
+        const struct { const char* p; int n; } fields[2] = {{entry.name, 8}, {entry.ext, 3}};
+        for (const auto& f : fields) {
+            for (int i = 0; i < f.n && !bad; ++i) {
+                const uint8_t c = static_cast<uint8_t>(f.p[i]);
+                if (isLead(c) && i + 1 < f.n && isTrail(static_cast<uint8_t>(f.p[i + 1]))) {
+                    ++i;  // double-byte character
+                } else if (c == '/' || c == '\\') {
+                    bad = true;
+                }
+            }
+        }
+        const std::string name = formatFilename(entry.name, entry.ext);
+        if (bad) {
+            result.addWarning("Entry name contains a path separator: \"" + name +
+                              "\" (not reachable by path; rename or delete it)",
+                              path.empty() ? "/" : path);
+        }
+        if ((entry.attr & ATTR_DIRECTORY) && entry.startCluster >= 2 &&
+            entry.startCluster < m_totalClusters + 2 &&
+            std::find(visited.begin(), visited.end(), entry.startCluster) == visited.end()) {
+            visited.push_back(entry.startCluster);
+            checkEntryNames(entry.startCluster, path + "/" + name, visited, result);
+        }
+    }
 }
 
 bool Human68kHandler::parseBPB() {
@@ -547,33 +604,24 @@ FileEntry Human68kHandler::dirEntryToFileEntry(const DirEntry& entry) const {
 }
 
 std::vector<uint8_t> Human68kHandler::readFile(const std::string& filename) {
-    auto entries = readRootDirectory();
-    int idx = findDirectoryEntry(entries, filename);
+    // A name with a separator is a path: look in its parent directory only
+    // (never match the whole string against root, where an older rdedisktool
+    // could have stored an entry literally named "SUB/A.TXT").
+    std::vector<DirEntry> entries;
+    int idx = -1;
+    std::string parent, leaf;
+    uint16_t dirCluster = 0;
+    if (filename.find_first_of("/\\") == std::string::npos) {
+        entries = readRootDirectory();
+        idx = findDirectoryEntry(entries, filename);
+    } else if (splitParentPath(filename, parent, leaf) &&
+               resolveDirCluster(parent, dirCluster)) {
+        entries = getDirectoryEntries(dirCluster);
+        idx = findDirectoryEntry(entries, leaf);
+    }
 
     if (idx < 0) {
-        // Try subdirectory path
-        size_t lastSlash = filename.rfind('/');
-        if (lastSlash == std::string::npos) {
-            lastSlash = filename.rfind('\\');
-        }
-
-        if (lastSlash != std::string::npos) {
-            std::string dirPath = filename.substr(0, lastSlash);
-            std::string name = filename.substr(lastSlash + 1);
-
-            auto [cluster, resolved] = resolvePath(dirPath);
-            if (cluster != 0) {
-                auto dirEntries = getDirectoryEntries(cluster);
-                idx = findDirectoryEntry(dirEntries, name);
-                if (idx >= 0) {
-                    entries = dirEntries;
-                }
-            }
-        }
-
-        if (idx < 0) {
-            throw std::runtime_error("File not found: " + filename);
-        }
+        throw std::runtime_error("File not found: " + filename);
     }
 
     const auto& entry = entries[idx];
@@ -599,11 +647,29 @@ bool Human68kHandler::writeFile(const std::string& filename,
                                const std::vector<uint8_t>& data,
                                const FileMetadata& metadata) {
     repairOversizedBpb();
+    std::string parent, leaf;
+    uint16_t dirCluster = 0;
+    if (!splitParentPath(filename, parent, leaf) || !resolveDirCluster(parent, dirCluster)) {
+        return false;  // Parent directory missing (it is never created here)
+    }
+
+    {
+        auto current = getDirectoryEntries(dirCluster);
+        int existing = findDirectoryEntry(current, leaf);
+        if (existing >= 0 && (current[existing].attr & ATTR_DIRECTORY)) {
+            return false;  // A directory has this name
+        }
+    }
+
     // Delete existing file if present
     deleteFile(filename);
 
-    auto entries = readRootDirectory();
+    auto entries = getDirectoryEntries(dirCluster);
     auto fat = readFAT();
+
+    if (findDirectoryEntry(entries, leaf) >= 0) {
+        return false;  // Still there (duplicate entries on a damaged disk)
+    }
 
     // Find free directory entry
     int freeIdx = -1;
@@ -616,7 +682,12 @@ bool Human68kHandler::writeFile(const std::string& filename,
     }
 
     if (freeIdx < 0) {
-        return false;  // No free directory entries
+        // Root has a fixed size; a subdirectory grows by one cluster.
+        const size_t oldSize = entries.size();
+        if (dirCluster == 0 || !extendDirectory(fat, dirCluster, entries)) {
+            return false;  // No free directory entries
+        }
+        freeIdx = static_cast<int>(oldSize);
     }
 
     // Allocate clusters for data
@@ -662,7 +733,7 @@ bool Human68kHandler::writeFile(const std::string& filename,
     // Create directory entry
     DirEntry& entry = entries[freeIdx];
     std::memset(&entry, 0, sizeof(DirEntry));
-    parseFilename(filename, entry.name, entry.ext);
+    parseFilename(leaf, entry.name, entry.ext);
     entry.attr = ATTR_ARCHIVE;
     entry.startCluster = firstCluster;
     entry.fileSize = static_cast<uint32_t>(data.size());
@@ -672,17 +743,23 @@ bool Human68kHandler::writeFile(const std::string& filename,
     entry.date = ((2024 - 1980) << 9) | (1 << 5) | 1;  // 2024-01-01
     entry.time = (12 << 11) | (0 << 5) | 0;  // 12:00:00
 
-    // Write FAT and directory
+    // Write FAT and directory (the FAT first: a grown directory's new
+    // cluster must be in its chain before setDirectoryEntries follows it)
     writeFAT(fat);
-    writeRootDirectory(entries);
+    setDirectoryEntries(dirCluster, entries);
 
     return true;
 }
 
 bool Human68kHandler::deleteFile(const std::string& filename) {
     repairOversizedBpb();
-    auto entries = readRootDirectory();
-    int idx = findDirectoryEntry(entries, filename);
+    std::string parent, leaf;
+    uint16_t dirCluster = 0;
+    if (!splitParentPath(filename, parent, leaf) || !resolveDirCluster(parent, dirCluster)) {
+        return false;  // File not found
+    }
+    auto entries = getDirectoryEntries(dirCluster);
+    int idx = findDirectoryEntry(entries, leaf);
 
     if (idx < 0) {
         return false;  // File not found
@@ -705,7 +782,7 @@ bool Human68kHandler::deleteFile(const std::string& filename) {
     entry.name[0] = static_cast<char>(DIR_FREE);
 
     writeFAT(fat);
-    writeRootDirectory(entries);
+    setDirectoryEntries(dirCluster, entries);
 
     return true;
 }
@@ -801,8 +878,12 @@ size_t Human68kHandler::getTotalSpace() const {
 }
 
 bool Human68kHandler::fileExists(const std::string& filename) const {
-    auto entries = readRootDirectory();
-    return findDirectoryEntry(entries, filename) >= 0;
+    std::string parent, leaf;
+    uint16_t dirCluster = 0;
+    if (!splitParentPath(filename, parent, leaf) || !resolveDirCluster(parent, dirCluster)) {
+        return false;
+    }
+    return findDirectoryEntry(getDirectoryEntries(dirCluster), leaf) >= 0;
 }
 
 bool Human68kHandler::format(const std::string& volumeName) {
@@ -967,30 +1048,14 @@ Human68kHandler::ClusterInfo Human68kHandler::getClusterInfo() const {
 
 bool Human68kHandler::createDirectory(const std::string& path) {
     repairOversizedBpb();
-    // Find parent directory
-    size_t lastSlash = path.rfind('/');
-    if (lastSlash == std::string::npos) {
-        lastSlash = path.rfind('\\');
-    }
-
-    std::string dirName;
-    std::vector<DirEntry> parentEntries;
+    // Find parent directory (every component must be a directory)
+    std::string parentPath, dirName;
     uint16_t parentCluster = 0;  // 0 = root directory
-
-    if (lastSlash != std::string::npos && lastSlash > 0) {
-        std::string parentPath = path.substr(0, lastSlash);
-        dirName = path.substr(lastSlash + 1);
-
-        auto [cluster, name] = resolvePath(parentPath);
-        if (cluster == 0 && !parentPath.empty()) {
-            return false;  // Parent not found
-        }
-        parentCluster = cluster;
-        parentEntries = (parentCluster == 0) ? readRootDirectory() : getDirectoryEntries(parentCluster);
-    } else {
-        dirName = (lastSlash == 0) ? path.substr(1) : path;
-        parentEntries = readRootDirectory();
+    if (!splitParentPath(path, parentPath, dirName) ||
+        !resolveDirCluster(parentPath, parentCluster)) {
+        return false;  // Parent not found
     }
+    auto parentEntries = getDirectoryEntries(parentCluster);
 
     // Check if directory already exists
     if (findDirectoryEntry(parentEntries, dirName) >= 0) {
@@ -1007,12 +1072,20 @@ bool Human68kHandler::createDirectory(const std::string& path) {
         }
     }
 
+    if (freeIdx < 0 && parentCluster == 0) {
+        return false;  // the root directory has a fixed size
+    }
+    auto fat = readFAT();
     if (freeIdx < 0) {
-        return false;
+        // A full subdirectory grows by one cluster.
+        const size_t oldSize = parentEntries.size();
+        if (!extendDirectory(fat, parentCluster, parentEntries)) {
+            return false;
+        }
+        freeIdx = static_cast<int>(oldSize);
     }
 
     // Allocate cluster for new directory
-    auto fat = readFAT();
     uint16_t newCluster = allocateCluster(fat);
     if (newCluster == 0) {
         return false;
@@ -1187,6 +1260,78 @@ std::pair<uint16_t, std::string> Human68kHandler::resolvePath(const std::string&
     }
 
     return {currentCluster, components.back()};
+}
+
+bool Human68kHandler::splitParentPath(const std::string& path, std::string& parent,
+                                      std::string& leaf) {
+    const size_t sep = path.find_last_of("/\\");
+    if (sep == std::string::npos) {
+        parent.clear();
+        leaf = path;
+    } else {
+        parent = path.substr(0, sep);
+        leaf = path.substr(sep + 1);
+    }
+    return !(leaf.empty() || leaf == "." || leaf == "..");
+}
+
+bool Human68kHandler::resolveDirCluster(const std::string& path, uint16_t& cluster) const {
+    uint16_t current = 0;  // root
+    size_t start = 0;
+    while (start <= path.size()) {
+        size_t end = path.find_first_of("/\\", start);
+        if (end == std::string::npos) {
+            end = path.size();
+        }
+        const std::string component = path.substr(start, end - start);
+        start = end + 1;
+        if (component.empty()) {
+            continue;  // leading, trailing or repeated separator
+        }
+        if (component == "." || component == "..") {
+            return false;
+        }
+        auto entries = getDirectoryEntries(current);
+        int idx = findDirectoryEntry(entries, component);
+        if (idx < 0 || !(entries[idx].attr & ATTR_DIRECTORY) ||
+            entries[idx].startCluster < 2 ||
+            entries[idx].startCluster >= m_totalClusters + 2) {
+            return false;
+        }
+        current = entries[idx].startCluster;
+    }
+    cluster = current;
+    return true;
+}
+
+bool Human68kHandler::extendDirectory(std::vector<uint8_t>& fat, uint16_t dirCluster,
+                                      std::vector<DirEntry>& entries) {
+    if (dirCluster < 2) {
+        return false;  // the root directory cannot grow
+    }
+    uint16_t tail = dirCluster;
+    size_t steps = 0;
+    for (uint16_t next = getFATEntry(fat, tail); next >= 2 && next < FAT12_RESERVED;
+         next = getFATEntry(fat, tail)) {
+        tail = next;
+        if (++steps > m_totalClusters) {
+            return false;  // looped chain
+        }
+    }
+    const uint16_t added = allocateCluster(fat);  // marked end of chain
+    if (added == 0) {
+        return false;
+    }
+    setFATEntry(fat, tail, added);
+    // Clear the new cluster now: it is not referenced until the caller
+    // writes the FAT, and must never join the chain with stale bytes.
+    writeCluster(added, std::vector<uint8_t>(m_sectorsPerCluster * m_bytesPerSector, 0));
+    const size_t perCluster = (m_sectorsPerCluster * m_bytesPerSector) / sizeof(DirEntry);
+    DirEntry empty;
+    std::memset(&empty, 0, sizeof(DirEntry));
+    // entries already covers the whole old chain; the new cluster follows it
+    entries.resize(entries.size() + perCluster, empty);
+    return true;
 }
 
 std::vector<Human68kHandler::DirEntry> Human68kHandler::readDirectoryCluster(uint16_t cluster) const {

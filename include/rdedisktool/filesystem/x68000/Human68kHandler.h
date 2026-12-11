@@ -162,6 +162,21 @@ private:
 
     // Subdirectory support
     std::pair<uint16_t, std::string> resolvePath(const std::string& path) const;
+    // Split a path at its last '/' or '\' into parent path and leaf name.
+    // False when the leaf is empty, "." or "..".
+    static bool splitParentPath(const std::string& path, std::string& parent, std::string& leaf);
+    // Cluster of the directory named by path (0 = root). False unless every
+    // component exists and is a directory with a valid start cluster;
+    // "." and ".." components are refused.
+    bool resolveDirCluster(const std::string& path, uint16_t& cluster) const;
+    // Make room for one more entry in a full subdirectory: allocate a cluster
+    // in the caller's FAT copy, link it to the end of the directory's chain
+    // and append its (empty) entries. Only the new, still unreferenced
+    // cluster is written (zeros); false when out of space.
+    bool extendDirectory(std::vector<uint8_t>& fat, uint16_t dirCluster,
+                         std::vector<DirEntry>& entries);
+    void checkEntryNames(uint16_t cluster, const std::string& path,
+                         std::vector<uint16_t>& visited, ValidationResult& result) const;
     std::vector<DirEntry> readDirectoryCluster(uint16_t cluster) const;
     void writeDirectoryCluster(uint16_t cluster, const std::vector<DirEntry>& entries);
     int findEntryInDirectory(uint16_t cluster, const std::string& name) const;

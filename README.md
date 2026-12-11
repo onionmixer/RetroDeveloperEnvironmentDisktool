@@ -1068,6 +1068,12 @@ rdedisktool delete mydisk.xdf GAMES/ACTION/SHOOTER.X
 rdedisktool rmdir mydisk.xdf GAMES/ACTION
 ```
 
+Paths may use `/` or `\`. The parent directory must already exist (`add` never
+creates it); a full subdirectory grows by one cluster, the root directory keeps
+its fixed size. Older rdedisktool versions stored `add ... SUB/FILE` as a root
+entry literally named `SUB/FILE`; `validate` now reports such entries as a
+warning ("Entry name contains a path separator").
+
 #### HFS Subdirectory Example
 
 ```bash
